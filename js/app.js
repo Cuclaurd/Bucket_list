@@ -1,4 +1,43 @@
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-app.js";
+import {
+  getFirestore,
+  collection as firestoreCollection,
+  doc,
+  setDoc,
+  deleteDoc,
+  onSnapshot
+} from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/11.0.1/firebase-auth.js";
 import { startScene } from "./scene.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyD6hDRITqJ24ceM-HSHDgYnX9XtNRkh6i0",
+  authDomain: "athena-c093d.firebaseapp.com",
+  databaseURL: "https://athena-c093d-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId: "athena-c093d",
+  storageBucket: "athena-c093d.firebasestorage.app",
+  messagingSenderId: "370761527154",
+  appId: "1:370761527154:web:aa31aad3226b10a4c0f7eb",
+  measurementId: "G-EP8B4LH4WK"
+};
+
+const ALLOWED_EMAILS = new Set([
+  "stimeur@gmail.com",
+  "danieldo92400@gmail.com",
+  "llc.athenais@gmail.com"
+]);
+
+const firebaseApp = initializeApp(firebaseConfig);
+const db = getFirestore(firebaseApp);
+const auth = getAuth(firebaseApp);
+const googleProvider = new GoogleAuthProvider();
+const wishesCol = firestoreCollection(db, "wishes");
 
 const STORAGE_KEY = "clairiere-souhaits-v1";
 const field = document.querySelector("#field");
@@ -6,6 +45,9 @@ const items = document.querySelector("#items");
 const list = document.querySelector("#list");
 const recap = document.querySelector(".recap");
 const recapDragHandle = document.querySelector("#recap-drag-handle");
+const recapAddButton = document.querySelector("#recap-add");
+const authButton = document.querySelector("#auth-btn");
+const connText = document.querySelector("#conn");
 const backdrop = document.querySelector("#modal-backdrop");
 const panel = document.querySelector("#wish-panel");
 const dragHandle = document.querySelector("#panel-drag-handle");
@@ -13,10 +55,11 @@ const form = document.querySelector("#f");
 const input = document.querySelector("#w");
 const detail = document.querySelector("#wish-detail");
 const elements = new Map();
+
 let wishes = [];
 let mode = "local";
 let ready = false;
-let collection = null;
+let currentUser = null;
 let activeWishId = null;
 let removeConfirmationId = null;
 let returnFocus = null;
@@ -24,6 +67,12 @@ let drag = null;
 let noteDrag = null;
 let recapDrag = null;
 let suppressNoteClick = null;
+
+function canEdit() {
+  if (mode !== "shared") return true;
+  const email = currentUser?.email?.toLowerCase();
+  return Boolean(email && ALLOWED_EMAILS.has(email));
+}
 
 function normalize(wish) {
   const x = Number.isFinite(+wish.x) ? +wish.x : 50;
@@ -44,6 +93,28 @@ function clamp(value, min, max) {
 
 function setStatus(message) {
   document.querySelector("#st").textContent = message;
+}
+
+function updateAuthUI() {
+  const editable = ready && canEdit();
+  document.querySelector("#go").disabled = !editable;
+  recapAddButton.disabled = !editable;
+
+  if (mode === "shared") {
+    authButton.hidden = false;
+    if (currentUser) {
+      authButton.textContent = "Se déconnecter";
+      connText.textContent = canEdit()
+        ? `Clairière partagée · Connecté (${currentUser.email})`
+        : `Lecture seule · ${currentUser.email} n’est pas autorisé à modifier.`;
+    } else {
+      authButton.textContent = "Se connecter avec Google";
+      connText.textContent = "Clairière partagée (lecture seule) · Connecte-toi pour modifier.";
+    }
+  } else {
+    authButton.hidden = true;
+    connText.textContent = "Clairière enregistrée sur cet appareil.";
+  }
 }
 
 function loadLocal() {
@@ -98,9 +169,12 @@ function pickPosition() {
 }
 
 async function put(wish) {
+  if (!canEdit()) {
+    throw new Error("Connexion avec un compte autorisé requise.");
+  }
   const previous = wishes.find(item => item.id === wish.id);
   if (mode === "shared") {
-    await collection.doc(wish.id).set(wish);
+    await setDoc(doc(db, "wishes", wish.id), wish);
   } else {
     const index = wishes.findIndex(item => item.id === wish.id);
     const nextWishes = [...wishes];
@@ -116,8 +190,11 @@ async function put(wish) {
 }
 
 async function removeWish(id) {
+  if (!canEdit()) {
+    throw new Error("Connexion avec un compte autorisé requise.");
+  }
   if (mode === "shared") {
-    await collection.doc(id).delete();
+    await deleteDoc(doc(db, "wishes", id));
     return;
   }
   const nextWishes = wishes.filter(wish => wish.id !== id);
@@ -127,19 +204,25 @@ async function removeWish(id) {
 }
 
 function openPanel(type, wish = null, trigger = document.activeElement) {
+  if (type === "add" && !canEdit()) return;
   returnFocus = trigger instanceof HTMLElement ? trigger : null;
   activeWishId = wish?.id ?? null;
   removeConfirmationId = null;
   const isDetail = type === "detail";
   form.hidden = isDetail;
   detail.hidden = !isDetail;
+  setStatus("");
   document.querySelector("#panel-title").textContent = isDetail ? "Détail du souhait" : "Ajouter un souhait";
   backdrop.hidden = false;
   panel.hidden = false;
   resetPanelPosition();
   renderDetail();
-  if (isDetail) document.querySelector("#detail-done").focus();
-  else input.focus();
+  if (isDetail) {
+    const focusTarget = canEdit() ? document.querySelector("#detail-done") : document.querySelector("#panel-close");
+    focusTarget.focus();
+  } else {
+    input.focus();
+  }
 }
 
 function closePanel() {
@@ -158,17 +241,23 @@ function resetPanelPosition() {
 function renderDetail() {
   const wish = wishes.find(item => item.id === activeWishId);
   if (!wish || detail.hidden) return;
+  const editable = canEdit();
   document.querySelector("#detail-text").textContent = wish.text;
   document.querySelector("#detail-meta").textContent =
     `${wish.at ? `Ajouté le ${new Date(wish.at).toLocaleDateString("fr-FR")}` : ""}${wish.done ? " · réalisé" : ""}`;
-  document.querySelector("#detail-done").textContent = wish.done ? "À refaire" : "C’est fait !";
-  document.querySelector("#detail-delete").textContent =
-    removeConfirmationId === wish.id ? "Confirmer le retrait" : "Retirer";
+  const doneButton = document.querySelector("#detail-done");
+  const deleteButton = document.querySelector("#detail-delete");
+  doneButton.textContent = wish.done ? "À refaire" : "C’est fait !";
+  deleteButton.textContent = removeConfirmationId === wish.id ? "Confirmer le retrait" : "Retirer";
+  doneButton.disabled = !editable;
+  deleteButton.disabled = !editable;
 }
 
 function render() {
   const seen = new Set();
   const bounds = field.getBoundingClientRect();
+  const editable = canEdit();
+
   for (const wish of wishes) {
     seen.add(wish.id);
     let button = elements.get(wish.id);
@@ -200,10 +289,15 @@ function render() {
       elements.set(wish.id, button);
       items.append(button);
     }
-    const tilt = (([...wish.id].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7) - 3) * .8;
+    const tilt = (([...wish.id].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7) - 3) * 0.8;
     button.style.setProperty("--tilt", `${tilt}deg`);
-    button.setAttribute("aria-label", `Post-it : ${wish.text}. Fais glisser pour déplacer.`);
-    button.title = "Fais glisser pour déplacer";
+    button.setAttribute(
+      "aria-label",
+      editable
+        ? `Post-it : ${wish.text}. Fais glisser pour déplacer.`
+        : `Post-it : ${wish.text}. Clique pour voir le détail.`
+    );
+    button.title = editable ? "Fais glisser pour déplacer" : "Clique pour voir le détail";
     button.querySelector(".wish-note__text").textContent = wish.text;
     const centerX = clamp(wish.x / 100 * bounds.width, button.offsetWidth / 2, bounds.width - button.offsetWidth / 2);
     const bottom = clamp(wish.y / 100 * bounds.height, button.offsetHeight, bounds.height);
@@ -226,9 +320,11 @@ function render() {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.checked = wish.done;
+    checkbox.disabled = !editable;
     checkbox.setAttribute("aria-label", `Marquer « ${wish.text} » comme ${wish.done ? "à faire" : "réalisé"}`);
     checkbox.addEventListener("change", () => {
       put({ ...wish, done: checkbox.checked }).catch(error => {
+        checkbox.checked = wish.done;
         setStatus("La modification n’a pas pu être enregistrée.");
         console.error("Impossible de modifier le souhait.", error);
       });
@@ -241,6 +337,7 @@ function render() {
     const removeButton = document.createElement("button");
     removeButton.type = "button";
     removeButton.className = "wish-remove";
+    removeButton.hidden = !editable;
     removeButton.textContent = removeConfirmationId === wish.id ? "Oui ?" : "×";
     removeButton.setAttribute("aria-label", `Retirer « ${wish.text} »`);
     removeButton.addEventListener("click", async () => {
@@ -274,10 +371,7 @@ function render() {
 function startMode(nextMode) {
   mode = nextMode;
   ready = true;
-  document.querySelector("#go").disabled = false;
-  document.querySelector("#conn").textContent = mode === "shared"
-    ? "Clairière partagée : vos souhaits sont synchronisés."
-    : "Clairière enregistrée sur cet appareil.";
+  updateAuthUI();
 }
 
 function startLocal() {
@@ -326,7 +420,7 @@ function movePanelWithKeyboard(event) {
 }
 
 function beginNoteDrag(event) {
-  if (event.button !== 0 || noteDrag) return;
+  if (!canEdit() || event.button !== 0 || noteDrag) return;
   const note = event.currentTarget;
   const rect = note.getBoundingClientRect();
   noteDrag = {
@@ -384,6 +478,7 @@ function finishNoteDrag(event) {
   const wish = wishes.find(item => item.id === completedDrag.id);
   if (!wish) return;
   put({ ...wish, x: +x.toFixed(2), y: +y.toFixed(2) }).catch(error => {
+    render();
     setStatus("La position du post-it n’a pas pu être enregistrée.");
     console.error("Impossible d’enregistrer la position du post-it.", error);
   });
@@ -426,7 +521,27 @@ function moveRecapWithKeyboard(event) {
   placeRecap(rect.left + delta[0], rect.top + delta[1]);
 }
 
-document.querySelector("#recap-add").addEventListener("click", event => openPanel("add", null, event.currentTarget));
+authButton.addEventListener("click", async () => {
+  try {
+    if (currentUser) {
+      await signOut(auth);
+    } else {
+      await signInWithPopup(auth, googleProvider);
+    }
+  } catch (error) {
+    if (error.code === "auth/popup-closed-by-user") return;
+    if (error.code === "auth/unauthorized-domain") {
+      connText.textContent = "Domaine non autorisé dans Firebase Authentication.";
+    } else if (error.code === "auth/popup-blocked") {
+      connText.textContent = "Autorise les fenêtres pop-up pour te connecter.";
+    } else {
+      connText.textContent = "Connexion impossible. Vérifie la console.";
+    }
+    console.error("Erreur d’authentification Google.", error);
+  }
+});
+
+recapAddButton.addEventListener("click", event => openPanel("add", null, event.currentTarget));
 document.querySelector("#panel-close").addEventListener("click", closePanel);
 document.querySelector("#cancel").addEventListener("click", closePanel);
 backdrop.addEventListener("click", event => {
@@ -445,7 +560,7 @@ recapDragHandle.addEventListener("keydown", moveRecapWithKeyboard);
 
 document.querySelector("#detail-done").addEventListener("click", async () => {
   const wish = wishes.find(item => item.id === activeWishId);
-  if (!wish) return;
+  if (!wish || !canEdit()) return;
   try {
     await put({ ...wish, done: !wish.done });
     setStatus(wish.done ? "Souhait remis dans la liste." : "Un souhait réalisé de plus !");
@@ -456,7 +571,7 @@ document.querySelector("#detail-done").addEventListener("click", async () => {
 });
 
 document.querySelector("#detail-delete").addEventListener("click", async () => {
-  if (!activeWishId) return;
+  if (!activeWishId || !canEdit()) return;
   if (removeConfirmationId !== activeWishId) {
     removeConfirmationId = activeWishId;
     renderDetail();
@@ -494,7 +609,7 @@ document.addEventListener("keydown", event => {
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const text = input.value.trim();
-  if (!text || !ready) return;
+  if (!text || !ready || !canEdit()) return;
   const position = pickPosition();
   const wish = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -514,28 +629,21 @@ form.addEventListener("submit", async event => {
   }
 });
 
-async function start() {
+function start() {
   startScene();
-  let database = null;
-  try {
-    database = await Promise.race([
-      window.claude ? window.claude.use("db") : null,
-      new Promise(resolve => setTimeout(() => resolve(null), 8000))
-    ]);
-  } catch (error) {
-    console.error("La base partagée n’est pas disponible.", error);
-  }
-  if (!database) {
-    startLocal();
-    return;
-  }
 
-  collection = database.collection("epees");
+  onAuthStateChanged(auth, user => {
+    currentUser = user;
+    updateAuthUI();
+    render();
+  });
+
   let receivedSnapshot = false;
   try {
-    collection.onSnapshot(
+    onSnapshot(
+      wishesCol,
       snapshot => {
-        wishes = snapshot.docs.map(doc => normalize({ ...doc.data(), id: doc.id }));
+        wishes = snapshot.docs.map(item => normalize({ ...item.data(), id: item.id }));
         if (!receivedSnapshot) {
           receivedSnapshot = true;
           startMode("shared");
@@ -548,7 +656,7 @@ async function start() {
           receivedSnapshot = true;
           startLocal();
         } else {
-          setStatus("Connexion perdue. Recharge la page pour reprendre.");
+          connText.textContent = "Connexion perdue. Recharge la page pour reprendre.";
         }
       }
     );
@@ -556,6 +664,7 @@ async function start() {
     console.error("Impossible de démarrer la clairière partagée.", error);
     startLocal();
   }
+
   setTimeout(() => {
     if (!receivedSnapshot) {
       receivedSnapshot = true;
