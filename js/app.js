@@ -307,7 +307,7 @@ function startMode(nextMode) {
   ready = true;
   document.querySelector("#go").disabled = false;
   document.querySelector("#conn").textContent = mode === "shared"
-    ? "Clairière partagée : vos souhaits sont synchronisés."
+    ? "Je veux des puntos"
     : "Clairière enregistrée sur cet appareil.";
 }
 
