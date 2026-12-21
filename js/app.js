@@ -9,10 +9,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-firestore.js";
 import {
   getAuth,
-  GoogleAuthProvider,
-  signInWithPopup,
-  signOut,
-  onAuthStateChanged
+  signInAnonymously
 } from "https://www.gstatic.com/firebasejs/11.0.1/firebase-auth.js";
 import { startScene } from "./scene.js";
 
@@ -27,16 +24,9 @@ const firebaseConfig = {
   measurementId: "G-EP8B4LH4WK"
 };
 
-const ALLOWED_EMAILS = new Set([
-  "stimeur@gmail.com",
-  "danieldo92400@gmail.com",
-  "llc.athenais@gmail.com"
-]);
-
 const firebaseApp = initializeApp(firebaseConfig);
 const db = getFirestore(firebaseApp);
 const auth = getAuth(firebaseApp);
-const googleProvider = new GoogleAuthProvider();
 const wishesCol = firestoreCollection(db, "wishes");
 
 const STORAGE_KEY = "clairiere-souhaits-v1";
@@ -45,9 +35,6 @@ const items = document.querySelector("#items");
 const list = document.querySelector("#list");
 const recap = document.querySelector(".recap");
 const recapDragHandle = document.querySelector("#recap-drag-handle");
-const recapAddButton = document.querySelector("#recap-add");
-const authButton = document.querySelector("#auth-btn");
-const connText = document.querySelector("#conn");
 const backdrop = document.querySelector("#modal-backdrop");
 const panel = document.querySelector("#wish-panel");
 const dragHandle = document.querySelector("#panel-drag-handle");
@@ -59,7 +46,6 @@ const elements = new Map();
 let wishes = [];
 let mode = "local";
 let ready = false;
-let currentUser = null;
 let activeWishId = null;
 let removeConfirmationId = null;
 let returnFocus = null;
@@ -67,12 +53,6 @@ let drag = null;
 let noteDrag = null;
 let recapDrag = null;
 let suppressNoteClick = null;
-
-function canEdit() {
-  if (mode !== "shared") return true;
-  const email = currentUser?.email?.toLowerCase();
-  return Boolean(email && ALLOWED_EMAILS.has(email));
-}
 
 function normalize(wish) {
   const x = Number.isFinite(+wish.x) ? +wish.x : 50;
@@ -93,28 +73,6 @@ function clamp(value, min, max) {
 
 function setStatus(message) {
   document.querySelector("#st").textContent = message;
-}
-
-function updateAuthUI() {
-  const editable = ready && canEdit();
-  document.querySelector("#go").disabled = !editable;
-  recapAddButton.disabled = !editable;
-
-  if (mode === "shared") {
-    authButton.hidden = false;
-    if (currentUser) {
-      authButton.textContent = "Se déconnecter";
-      connText.textContent = canEdit()
-        ? `Clairière partagée · Connecté (${currentUser.email})`
-        : `Lecture seule · ${currentUser.email} n’est pas autorisé à modifier.`;
-    } else {
-      authButton.textContent = "Se connecter avec Google";
-      connText.textContent = "Clairière partagée (lecture seule) · Connecte-toi pour modifier.";
-    }
-  } else {
-    authButton.hidden = true;
-    connText.textContent = "Clairière enregistrée sur cet appareil.";
-  }
 }
 
 function loadLocal() {
@@ -169,9 +127,6 @@ function pickPosition() {
 }
 
 async function put(wish) {
-  if (!canEdit()) {
-    throw new Error("Connexion avec un compte autorisé requise.");
-  }
   const previous = wishes.find(item => item.id === wish.id);
   if (mode === "shared") {
     await setDoc(doc(db, "wishes", wish.id), wish);
@@ -190,9 +145,6 @@ async function put(wish) {
 }
 
 async function removeWish(id) {
-  if (!canEdit()) {
-    throw new Error("Connexion avec un compte autorisé requise.");
-  }
   if (mode === "shared") {
     await deleteDoc(doc(db, "wishes", id));
     return;
@@ -204,7 +156,6 @@ async function removeWish(id) {
 }
 
 function openPanel(type, wish = null, trigger = document.activeElement) {
-  if (type === "add" && !canEdit()) return;
   returnFocus = trigger instanceof HTMLElement ? trigger : null;
   activeWishId = wish?.id ?? null;
   removeConfirmationId = null;
@@ -217,12 +168,8 @@ function openPanel(type, wish = null, trigger = document.activeElement) {
   panel.hidden = false;
   resetPanelPosition();
   renderDetail();
-  if (isDetail) {
-    const focusTarget = canEdit() ? document.querySelector("#detail-done") : document.querySelector("#panel-close");
-    focusTarget.focus();
-  } else {
-    input.focus();
-  }
+  if (isDetail) document.querySelector("#detail-done").focus();
+  else input.focus();
 }
 
 function closePanel() {
@@ -241,23 +188,17 @@ function resetPanelPosition() {
 function renderDetail() {
   const wish = wishes.find(item => item.id === activeWishId);
   if (!wish || detail.hidden) return;
-  const editable = canEdit();
   document.querySelector("#detail-text").textContent = wish.text;
   document.querySelector("#detail-meta").textContent =
     `${wish.at ? `Ajouté le ${new Date(wish.at).toLocaleDateString("fr-FR")}` : ""}${wish.done ? " · réalisé" : ""}`;
-  const doneButton = document.querySelector("#detail-done");
-  const deleteButton = document.querySelector("#detail-delete");
-  doneButton.textContent = wish.done ? "À refaire" : "C’est fait !";
-  deleteButton.textContent = removeConfirmationId === wish.id ? "Confirmer le retrait" : "Retirer";
-  doneButton.disabled = !editable;
-  deleteButton.disabled = !editable;
+  document.querySelector("#detail-done").textContent = wish.done ? "À refaire" : "C’est fait !";
+  document.querySelector("#detail-delete").textContent =
+    removeConfirmationId === wish.id ? "Confirmer le retrait" : "Retirer";
 }
 
 function render() {
   const seen = new Set();
   const bounds = field.getBoundingClientRect();
-  const editable = canEdit();
-
   for (const wish of wishes) {
     seen.add(wish.id);
     let button = elements.get(wish.id);
@@ -291,13 +232,8 @@ function render() {
     }
     const tilt = (([...wish.id].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 7) - 3) * 0.8;
     button.style.setProperty("--tilt", `${tilt}deg`);
-    button.setAttribute(
-      "aria-label",
-      editable
-        ? `Post-it : ${wish.text}. Fais glisser pour déplacer.`
-        : `Post-it : ${wish.text}. Clique pour voir le détail.`
-    );
-    button.title = editable ? "Fais glisser pour déplacer" : "Clique pour voir le détail";
+    button.setAttribute("aria-label", `Post-it : ${wish.text}. Fais glisser pour déplacer.`);
+    button.title = "Fais glisser pour déplacer";
     button.querySelector(".wish-note__text").textContent = wish.text;
     const centerX = clamp(wish.x / 100 * bounds.width, button.offsetWidth / 2, bounds.width - button.offsetWidth / 2);
     const bottom = clamp(wish.y / 100 * bounds.height, button.offsetHeight, bounds.height);
@@ -320,7 +256,6 @@ function render() {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.checked = wish.done;
-    checkbox.disabled = !editable;
     checkbox.setAttribute("aria-label", `Marquer « ${wish.text} » comme ${wish.done ? "à faire" : "réalisé"}`);
     checkbox.addEventListener("change", () => {
       put({ ...wish, done: checkbox.checked }).catch(error => {
@@ -337,7 +272,6 @@ function render() {
     const removeButton = document.createElement("button");
     removeButton.type = "button";
     removeButton.className = "wish-remove";
-    removeButton.hidden = !editable;
     removeButton.textContent = removeConfirmationId === wish.id ? "Oui ?" : "×";
     removeButton.setAttribute("aria-label", `Retirer « ${wish.text} »`);
     removeButton.addEventListener("click", async () => {
@@ -371,7 +305,10 @@ function render() {
 function startMode(nextMode) {
   mode = nextMode;
   ready = true;
-  updateAuthUI();
+  document.querySelector("#go").disabled = false;
+  document.querySelector("#conn").textContent = mode === "shared"
+    ? "Clairière partagée : vos souhaits sont synchronisés."
+    : "Clairière enregistrée sur cet appareil.";
 }
 
 function startLocal() {
@@ -420,7 +357,7 @@ function movePanelWithKeyboard(event) {
 }
 
 function beginNoteDrag(event) {
-  if (!canEdit() || event.button !== 0 || noteDrag) return;
+  if (event.button !== 0 || noteDrag) return;
   const note = event.currentTarget;
   const rect = note.getBoundingClientRect();
   noteDrag = {
@@ -521,27 +458,7 @@ function moveRecapWithKeyboard(event) {
   placeRecap(rect.left + delta[0], rect.top + delta[1]);
 }
 
-authButton.addEventListener("click", async () => {
-  try {
-    if (currentUser) {
-      await signOut(auth);
-    } else {
-      await signInWithPopup(auth, googleProvider);
-    }
-  } catch (error) {
-    if (error.code === "auth/popup-closed-by-user") return;
-    if (error.code === "auth/unauthorized-domain") {
-      connText.textContent = "Domaine non autorisé dans Firebase Authentication.";
-    } else if (error.code === "auth/popup-blocked") {
-      connText.textContent = "Autorise les fenêtres pop-up pour te connecter.";
-    } else {
-      connText.textContent = "Connexion impossible. Vérifie la console.";
-    }
-    console.error("Erreur d’authentification Google.", error);
-  }
-});
-
-recapAddButton.addEventListener("click", event => openPanel("add", null, event.currentTarget));
+document.querySelector("#recap-add").addEventListener("click", event => openPanel("add", null, event.currentTarget));
 document.querySelector("#panel-close").addEventListener("click", closePanel);
 document.querySelector("#cancel").addEventListener("click", closePanel);
 backdrop.addEventListener("click", event => {
@@ -560,7 +477,7 @@ recapDragHandle.addEventListener("keydown", moveRecapWithKeyboard);
 
 document.querySelector("#detail-done").addEventListener("click", async () => {
   const wish = wishes.find(item => item.id === activeWishId);
-  if (!wish || !canEdit()) return;
+  if (!wish) return;
   try {
     await put({ ...wish, done: !wish.done });
     setStatus(wish.done ? "Souhait remis dans la liste." : "Un souhait réalisé de plus !");
@@ -571,7 +488,7 @@ document.querySelector("#detail-done").addEventListener("click", async () => {
 });
 
 document.querySelector("#detail-delete").addEventListener("click", async () => {
-  if (!activeWishId || !canEdit()) return;
+  if (!activeWishId) return;
   if (removeConfirmationId !== activeWishId) {
     removeConfirmationId = activeWishId;
     renderDetail();
@@ -609,7 +526,7 @@ document.addEventListener("keydown", event => {
 form.addEventListener("submit", async event => {
   event.preventDefault();
   const text = input.value.trim();
-  if (!text || !ready || !canEdit()) return;
+  if (!text || !ready) return;
   const position = pickPosition();
   const wish = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
@@ -629,16 +546,29 @@ form.addEventListener("submit", async event => {
   }
 });
 
-function start() {
+async function start() {
   startScene();
 
-  onAuthStateChanged(auth, user => {
-    currentUser = user;
-    updateAuthUI();
-    render();
-  });
-
   let receivedSnapshot = false;
+  const fallbackTimer = setTimeout(() => {
+    if (!receivedSnapshot) {
+      receivedSnapshot = true;
+      startLocal();
+    }
+  }, 8000);
+
+  try {
+    await auth.authStateReady();
+    if (!auth.currentUser) {
+      await signInAnonymously(auth);
+    }
+  } catch (error) {
+    console.error("Impossible de se connecter anonymement à Firebase.", error);
+    clearTimeout(fallbackTimer);
+    startLocal();
+    return;
+  }
+
   try {
     onSnapshot(
       wishesCol,
@@ -646,6 +576,7 @@ function start() {
         wishes = snapshot.docs.map(item => normalize({ ...item.data(), id: item.id }));
         if (!receivedSnapshot) {
           receivedSnapshot = true;
+          clearTimeout(fallbackTimer);
           startMode("shared");
         }
         render();
@@ -654,23 +585,18 @@ function start() {
         console.error("Connexion à la clairière partagée perdue.", error);
         if (!receivedSnapshot) {
           receivedSnapshot = true;
+          clearTimeout(fallbackTimer);
           startLocal();
         } else {
-          connText.textContent = "Connexion perdue. Recharge la page pour reprendre.";
+          document.querySelector("#conn").textContent = "Connexion perdue. Recharge la page pour reprendre.";
         }
       }
     );
   } catch (error) {
     console.error("Impossible de démarrer la clairière partagée.", error);
+    clearTimeout(fallbackTimer);
     startLocal();
   }
-
-  setTimeout(() => {
-    if (!receivedSnapshot) {
-      receivedSnapshot = true;
-      startLocal();
-    }
-  }, 8000);
 }
 
 start();
